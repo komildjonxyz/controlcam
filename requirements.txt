@@ -1,0 +1,9 @@
+torch>=2.4,<3
+torchvision>=0.19
+ultralytics>=8.4.0,<9
+opencv-python>=4.10
+lap>=0.5.12
+fastapi>=0.115
+uvicorn>=0.31
+websockets>=13
+numpy>=1.26
