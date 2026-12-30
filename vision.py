@@ -1,14 +1,18 @@
 """Fixed restaurant camera inference. All positions are in the 1280 x 720 calibration."""
 
-import os
-from pathlib import Path
 import itertools
 import math
+import os
+from pathlib import Path
+
 import cv2
 import numpy as np
 
+from setup_weights import MODEL
+
 ROOT = Path(__file__).resolve().parent
-os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / ".cache"))
+os.environ.setdefault("TQDM_DISABLE", "1")
+WEIGHTS = ROOT / "weights" / MODEL
 os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".cache/mpl"))
 
 # head centre for each visible seated position, with perspective-dependent tolerance
@@ -58,6 +62,7 @@ class Association:
 
     def __init__(self):
         self.last = [None, None]
+        self.uniform_seen = {}
 
     def update(self, items, t):
         def cost(i, k):
@@ -100,19 +105,66 @@ def surface(frame):
     return data
 
 
-def inference(source, weights, rate=5, live=False):
+def uniform(frame, rect):
+    """Measure dark green uniform coverage away from background and faces."""
+    x, y, r, b = rect
+    w, h = r - x, b - y
+    if h <= 110 or w < 16:
+        return 0.0
+    roi = frame[y + int(0.17 * h) : y + int(0.46 * h), x + w // 4 : r - w // 4].astype(
+        np.int16
+    )
+    blue, green, red = roi.transpose(2, 0, 1)
+    return float(
+        np.mean(
+            (green - red > 5) & (blue - red > 2) & (green > blue - 7) & (green < 121)
+        )
+    )
+
+
+def is_staff(tracker, ident, rect, t, score):
+    # Keep a confirmed track through short turns or partial uniform occlusion.
+    x, y, r, b = rect
+    if score > 0.22:
+        if ident >= 0:
+            tracker.uniform_seen[ident] = t
+        return True
+    if t - tracker.uniform_seen.get(ident, -10) > 0.8:
+        return False
+    for prev in tracker.last:
+        if prev is None:
+            continue
+        old, a, bottom, when = prev
+        dt = t - when
+        distance = math.hypot((x + r) / 2 - a, b - bottom)
+        if (
+            ident >= 0
+            and old == ident
+            and 0 <= dt <= 0.8
+            and distance <= 55 + dt * 400
+            and b - y > 100
+        ):
+            return True
+    return False
+
+
+def inference(source, weights=None, rate=5, live=False):
     from time import monotonic
+
     import torch
-    from ultralytics import YOLO
+    from libreyolo import LibreYOLO
 
     torch.set_num_threads(min(4, os.cpu_count() or 1))
-    device = 0 if torch.cuda.is_available() else "cpu"
-    yolo = YOLO(str(weights))
-    custom = yolo.names.get(1) == "waiter"
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    yolo = LibreYOLO(str(weights or WEIGHTS), device=device)
+    names = getattr(yolo, "names", {}) or {}
+    custom = len(names) == 2 and names[1] == "waiter"
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
         raise RuntimeError("Video oqimi ochilmadi")
-    fps = cap.get(5) or 24
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not math.isfinite(fps) or not 1 <= fps <= 240:
+        fps = 24
     tracker = Association()
     index = -1
     start = monotonic()
@@ -128,39 +180,54 @@ def inference(source, weights, rate=5, live=False):
                 break
             frame = cv2.resize(frame, (1280, 720))
             t = round(monotonic() - start if live else index / fps, 3)
-            pred = yolo.track(
+            (pred,) = yolo.track(
                 frame,
                 persist=True,
-                tracker="bytetrack.yaml",
-                conf=0.22,
+                tracker="bytetrack",
+                color_format="bgr",
+                fps=fps if live else min(fps, rate),
+                track_conf=0.22,
                 imgsz=736,
-                device=device,
                 classes=[0, 1] if custom else [0],
-                verbose=False,
-            )[0]
+            )
+            tracker.uniform_seen = {
+                i: last for i, last in tracker.uniform_seen.items() if t - last <= 0.8
+            }
             staff = []
+            candidates = []
             guests = []
             boxes = []
-            for obj in pred.boxes:
-                x, y, r, b = obj.xyxy[0].round().int().tolist()
+            det = pred.boxes
+            coords = det.xyxy.tolist() if det is not None else []
+            ids = (
+                det.id.tolist()
+                if det is not None and det.id is not None
+                else [-1] * len(coords)
+            )
+            roles = det.cls.tolist() if coords else []
+            for ident, rect, category in zip(ids, coords, roles):
+                x, y, r, b = [
+                    max(0, min(round(v), lim))
+                    for v, lim in zip(rect, (1280, 720, 1280, 720))
+                ]
                 h, w = b - y, r - x
                 if b < 172 or h < 60 or w < 16:
                     continue
-                role = int(obj.cls.item())
-                if not role:
-                    roi = frame[
-                        y + int(0.17 * h) : y + int(0.46 * h), x + w // 4 : r - w // 4
-                    ].astype(np.int16)
-                    B, G, R = roi.transpose(2, 0, 1)
-                    role = int(
-                        h > 110
-                        and np.mean((G - R > 5) & (B - R > 2) & (G > B - 7) & (G < 121))
-                        > 0.22
-                    )
+                role = int(category) if custom else 0
+                if not custom:
+                    rect = (x, y, r, b)
+                    score = uniform(frame, rect)
+                    role = int(is_staff(tracker, int(ident), rect, t, score))
+                    if role and score <= 0.22:
+                        candidates.append(
+                            (int(ident), (x + r) // 2, b, rect, len(boxes))
+                        )
+                        boxes.append([x, y, r, b, 0])
+                        continue
                 if role:
                     staff.append(
                         (
-                            int(obj.id.item()) if obj.id is not None else -1,
+                            int(ident),
                             (x + r) // 2,
                             b,
                         )
@@ -168,6 +235,12 @@ def inference(source, weights, rate=5, live=False):
                 else:
                     guests.append((x, y, r, b))
                 boxes.append([x, y, r, b, role])
+            for ident, cx, bottom, rect, k in candidates:
+                if len(staff) < 2:
+                    staff.append((ident, cx, bottom))
+                    boxes[k][-1] = 1
+                else:
+                    guests.append(rect)
             yield (
                 {
                     "t": t,
@@ -175,8 +248,8 @@ def inference(source, weights, rate=5, live=False):
                     "c": counts(guests),
                     "s": surface(frame),
                     "box": boxes,
-                    "device": "CUDA" if device == 0 else "CPU",
-                    "model": "YOLO26n • zal" if custom else "YOLO26n-pose • rang",
+                    "device": "CUDA" if device != "cpu" else "CPU",
+                    "model": "LibreYOLO26n • zal" if custom else "LibreYOLO26n • rang",
                 },
                 frame,
             )
@@ -185,9 +258,12 @@ def inference(source, weights, rate=5, live=False):
 
 
 if __name__ == "__main__":
-    import sys, json
+    import json
+    import sys
 
     for rec, _ in inference(
-        sys.argv[1], sys.argv[2], float(sys.argv[3]) if len(sys.argv) > 3 else 5
+        sys.argv[1],
+        sys.argv[2] if len(sys.argv) > 2 else None,
+        float(sys.argv[3]) if len(sys.argv) > 3 else 5,
     ):
         print(json.dumps(rec, separators=(",", ":")), flush=True)

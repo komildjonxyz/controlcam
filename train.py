@@ -1,33 +1,26 @@
-from ultralytics import YOLO
-from pathlib import Path
-import torch
+"""Fine-tune LibreYOLO26 after manually reviewing the two-class labels."""
+
+from vision import ROOT, WEIGHTS
 
 if __name__ == "__main__":
-    data = "dataset.yaml" if Path("dataset.yaml").exists() else "hall.yaml"
-    model = YOLO("yolo26n.pt")
+    data = ROOT / "dataset.yaml"
+    if not data.exists():
+        data = ROOT / "hall.yaml"
+    if not data.exists():
+        raise SystemExit("Avval label.py orqali belgi yarating va tekshiring.")
+    import torch
+    from libreyolo import LibreYOLO
+
+    model = LibreYOLO(
+        str(WEIGHTS), device="cuda:0" if torch.cuda.is_available() else "cpu"
+    )
     model.train(
-        data=data,
+        data=str(data),
         epochs=10,
         batch=4,
         imgsz=544,
-        device=0 if torch.cuda.is_available() else "cpu",
+        device="0" if torch.cuda.is_available() else "cpu",
         workers=0,
-        freeze=10,
-        optimizer="AdamW",
-        lr0=0.001,
-        patience=5,
-        warmup_epochs=1,
-        close_mosaic=0,
-        mosaic=0,
-        hsv_h=0.004,
-        hsv_s=0.18,
-        hsv_v=0.15,
-        translate=0.04,
-        scale=0.12,
-        fliplr=0.2,
-        plots=False,
-        project="runs",
-        name="hall",
-        exist_ok=True,
+        freeze="backbone",
         seed=42,
     )

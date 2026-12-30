@@ -1,21 +1,18 @@
 #!/bin/zsh
-set -eu
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+set -euo pipefail
 cd "${0:A:h}"
-if [[ ! -x .venv/bin/python ]]; then
- if command -v uv >/dev/null; then
-   uv venv --python 3.12 .venv
- else
-   python3 -m venv .venv
- fi
+export MPLCONFIGDIR="$PWD/.cache/matplotlib"
+mkdir -p .cache
+if curl -fsS --max-time 2 http://127.0.0.1:8798/api/health 2>/dev/null | grep -q 'LibreYOLO26n.pt'; then
+  open http://127.0.0.1:8798/
+  exit 0
 fi
-if [[ ! -e .venv/.ok || requirements.txt -nt .venv/.ok ]];then
- if command -v uv >/dev/null;then
-   uv pip install --python .venv/bin/python -r requirements.txt
- else
-   .venv/bin/python -m pip install -r requirements.txt
- fi
- touch .venv/.ok
+if [[ ! -x .venv-libre/bin/python || ! -e .venv-libre/.ready || ! -s weights/LibreYOLO26n.pt || requirements.txt -nt .venv-libre/.ready ]]; then
+  zsh setup.command
 fi
-.venv/bin/python setup_weights.py
-exec .venv/bin/python server.py
+{
+  if ! grep -q 'LibreYOLO26' web/tracks.js; then
+    .venv-libre/bin/python -u prepare_video.py
+  fi
+  .venv-libre/bin/python -u server.py
+} 2>&1 | tee .cache/startup-libre.log

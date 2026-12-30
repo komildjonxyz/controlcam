@@ -1,11 +1,20 @@
 """Local-only live camera server. The prerecorded analysis works directly in a browser."""
 
+import asyncio
+import base64
+import os
+import threading
+import webbrowser
 from pathlib import Path
-import os, base64, webbrowser, threading, asyncio
+
+import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-import uvicorn
+
+from prepare_video import SOURCE, VIDEO
+from setup_weights import MODEL
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI()
@@ -46,7 +55,9 @@ async def camera(ws: WebSocket):
 
             src = os.environ.get("ZAL_CAMERA", "0")
             it = inference(
-                int(src) if src.isdecimal() else src, ROOT / "hall26.pt", live=True
+                int(src) if src.isdecimal() else src,
+                os.environ.get("ZAL_WEIGHTS") or None,
+                live=True,
             )
             while True:
                 packet = await asyncio.to_thread(frame, it)
@@ -56,7 +67,7 @@ async def camera(ws: WebSocket):
                 await asyncio.sleep(0.01)
         except WebSocketDisconnect:
             return
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - keep camera errors off the client
             print("Kamera:", type(exc).__name__)
             try:
                 await ws.send_json(
@@ -64,11 +75,25 @@ async def camera(ws: WebSocket):
                         "error": "Kamera ochilmadi. Manba, kutubxonalar va kamera ruxsatini tekshiring."
                     }
                 )
-            except Exception:
-                pass
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                return
         finally:
             if it is not None:
                 it.close()
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "app": "Restoran",
+        "model": Path(os.environ.get("ZAL_WEIGHTS") or MODEL).name,
+        "tracker": "bytetrack",
+    }
+
+
+@app.get("/sample.mp4")
+def sample():
+    return FileResponse(VIDEO) if VIDEO.is_file() else RedirectResponse(SOURCE)
 
 
 app.mount("/", StaticFiles(directory=ROOT / "web", html=True), name="web")

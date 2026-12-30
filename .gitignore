@@ -1,0 +1,12 @@
+.venv/
+.cache/
+*.pt
+*.mp4
+*.log
+__pycache__/
+runs/
+.venv-libre/
+hall/
+hall.yaml
+.ruff_cache/
+weights/
